@@ -1,36 +1,53 @@
-This is a [Next.js](https://nextjs.org) project bootstrapped with [`create-next-app`](https://nextjs.org/docs/app/api-reference/cli/create-next-app).
+# Dellivery AI — NDR Rescue Platform
 
-## Getting Started
+AI-powered Non-Delivery Report (NDR) recovery platform for Dellivery, built with Next.js, TypeScript, Tailwind CSS, Prisma (PostgreSQL / Supabase), Claude API, Zod, and Recharts.
 
-First, run the development server:
+## Features
 
-```bash
-npm run dev
-# or
-yarn dev
-# or
-pnpm dev
-# or
-bun dev
-```
+- **Resilient TMS Integration (`src/lib/tms/client.ts`)**:
+  - Paginated `GET /v1/ndr` ingestion and `GET /v1/shipments/{awb}` lookup.
+  - Keyed sliding-window rate limiter (max 30 requests/minute per key).
+  - Exponential backoff with jitter for 5xx/network errors and `Retry-After` handling for HTTP 429.
+  - Request timeouts via `AbortController`, `Idempotency-Key` on all writes, and mandatory shipment state/timeline verification before retrying uncertain writes.
+  - Deduplication to prevent duplicate reattempts.
+- **Stateful Multilingual AI Engine (`src/lib/ai/engine.ts`)**:
+  - Supports **English**, **Hindi**, **Hinglish**, and **Tamil**.
+  - Handles all 5 NDR reason codes (`CUSTOMER_NOT_REACHABLE`, `ADDRESS_ISSUE`, `FUTURE_DELIVERY_REQUESTED`, `CUSTOMER_REFUSED`, `COD_NOT_READY`).
+  - Validates reattempt dates (today through +3 days IST, never Sundays) and slots (`morning`, `afternoon`, `evening`).
+  - Validates pincodes via `GET /v1/pincodes/{pincode}` before updating TMS.
+  - Enforces single-reminder cap, one-time refusal clarification before RTO, polite abuse handling, and off-topic redirection.
+- **Safety & PII Layer (`src/lib/safety/`)**:
+  - Masks phone numbers, emails, and stored addresses before external AI calls and logs.
+  - Immediate `STOP` opt-out (`POST /v1/shipments/{awb}/opt-out`) and hard block on future automated messages.
+  - Prevents false discount/refund promises and invented payment links.
+- **Operations Dashboard (`src/components/dashboard/`)**:
+  - 8 KPI cards, Recharts analytics (failure reasons, language distribution, brand performance, RTO savings).
+  - Searchable, filterable NDR queue, WhatsApp-style conversation view with Human Takeover & manual reply, and full Shipment Timeline.
+- **Evaluation API**:
+  - `POST /api/eval/conversations`
+  - `POST /api/eval/conversations/{id}/messages`
+  - Gated by `ENABLE_EVAL_API="true"`.
 
-Open [http://localhost:3000](http://localhost:3000) with your browser to see the result.
+## Setup
 
-You can start editing the page by modifying `app/page.tsx`. The page auto-updates as you edit the file.
+1. Copy `.env.example` to `.env` and fill in `DATABASE_URL`, `DIRECT_URL`, `TMS_API_KEY`, `ANTHROPIC_API_KEY`, and `ENABLE_EVAL_API`.
+2. Push Prisma schema to Supabase PostgreSQL:
+   ```bash
+   npx prisma db push
+   ```
+3. Run unit tests:
+   ```bash
+   npx vitest run
+   ```
+4. Start the development server:
+   ```bash
+   npm run dev
+   ```
+5. Run the 300-conversation evaluation:
+   ```bash
+   npx tsx scripts/run-eval.ts --dataset ./data/eval_300.json --baseUrl http://localhost:3000 --tmsKey YOUR_TMS_KEY
+   ```
 
-This project uses [`next/font`](https://nextjs.org/docs/app/building-your-application/optimizing/fonts) to automatically optimize and load [Geist](https://vercel.com/font), a new font family for Vercel.
+## Documentation
 
-## Learn More
-
-To learn more about Next.js, take a look at the following resources:
-
-- [Next.js Documentation](https://nextjs.org/docs) - learn about Next.js features and API.
-- [Learn Next.js](https://nextjs.org/learn) - an interactive Next.js tutorial.
-
-You can check out [the Next.js GitHub repository](https://github.com/vercel/next.js) - your feedback and contributions are welcome!
-
-## Deploy on Vercel
-
-The easiest way to deploy your Next.js app is to use the [Vercel Platform](https://vercel.com/new?utm_medium=default-template&filter=next.js&utm_source=create-next-app&utm_campaign=create-next-app-readme) from the creators of Next.js.
-
-Check out our [Next.js deployment documentation](https://nextjs.org/docs/app/building-your-application/deploying) for more details.
+- Discovery Document: [`docs/discovery.md`](docs/discovery.md)

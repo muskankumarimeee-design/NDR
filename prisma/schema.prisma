@@ -1,0 +1,316 @@
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider  = "postgresql"
+  url       = env("DATABASE_URL")
+  directUrl = env("DIRECT_URL")
+}
+
+enum NDRReasonCode {
+  CUSTOMER_NOT_REACHABLE
+  ADDRESS_ISSUE
+  FUTURE_DELIVERY_REQUESTED
+  CUSTOMER_REFUSED
+  COD_NOT_READY
+}
+
+enum NDRStatus {
+  OPEN
+  CONTACTED
+  IN_PROGRESS
+  RESCUED
+  RTO_CONFIRMED
+  OPTED_OUT
+  ESCALATED
+  CLOSED
+}
+
+enum SupportedLanguage {
+  EN
+  HI
+  HINGLISH
+  TA
+}
+
+enum DeliverySlot {
+  MORNING
+  AFTERNOON
+  EVENING
+}
+
+enum ConversationStatus {
+  ACTIVE
+  WAITING_CUSTOMER
+  REMINDER_SENT
+  HUMAN_TAKEOVER
+  RESOLVED
+  RTO_CONFIRMED
+  OPTED_OUT
+  ESCALATED
+}
+
+enum MessageSender {
+  CUSTOMER
+  AI
+  OPERATOR
+  SYSTEM
+}
+
+enum TMSOperationType {
+  REATTEMPT
+  UPDATE_ADDRESS
+  PAYMENT_MODE
+  RTO
+  OPT_OUT
+}
+
+enum TMSOperationStatus {
+  PENDING
+  UNCERTAIN_TIMEOUT
+  SUCCEEDED
+  FAILED
+}
+
+enum TimelineEventType {
+  NDR_CREATED
+  CUSTOMER_CONTACTED
+  CUSTOMER_REPLIED
+  REMINDER_SENT
+  AI_ACTION
+  TMS_WRITE_BACK
+  REATTEMPT_SCHEDULED
+  ADDRESS_UPDATED
+  PREPAID_LINK_SENT
+  RTO_INITIATED
+  OPT_OUT_RECORDED
+  HUMAN_TAKEOVER
+  FINAL_OUTCOME
+}
+
+model BrandConfiguration {
+  id                  String   @id @default(cuid())
+  brandCode           String   @unique
+  brandName           String
+  defaultLanguage     SupportedLanguage @default(EN)
+  allowPrepaidConvert Boolean  @default(true)
+  maxReattemptDays    Int      @default(3)
+  avgOrderValueInr    Float    @default(1200)
+  avgRtoCostInr       Float    @default(140)
+  isActive            Boolean  @default(true)
+  createdAt           DateTime @default(now())
+  updatedAt           DateTime @updatedAt
+
+  shipments           Shipment[]
+}
+
+model Customer {
+  id                String   @id @default(cuid())
+  externalId        String?  @unique
+  name              String
+  phoneHash         String   @unique
+  phoneMasked       String
+  phoneEncrypted    String
+  preferredLanguage SupportedLanguage @default(EN)
+  createdAt         DateTime @default(now())
+  updatedAt         DateTime @updatedAt
+
+  shipments         Shipment[]
+  conversations     Conversation[]
+  optOuts           OptOut[]
+}
+
+model Shipment {
+  id              String   @id @default(cuid())
+  awb             String   @unique
+  orderId         String?
+  brandCode       String
+  brandName       String
+  paymentMode     String   @default("COD") // COD | PREPAID
+  codAmount       Float    @default(0)
+  currentStatus   String   @default("NDR")
+  addressLine1    String?
+  landmark        String?
+  city            String?
+  state           String?
+  pincode         String?
+  tmsRawJson      Json?
+  customerId      String
+  brandConfigId   String?
+  createdAt       DateTime @default(now())
+  updatedAt       DateTime @updatedAt
+
+  customer        Customer            @relation(fields: [customerId], references: [id])
+  brandConfig     BrandConfiguration? @relation(fields: [brandConfigId], references: [id])
+  ndrs            NDR[]
+  conversations   Conversation[]
+  timeline        ShipmentTimeline[]
+  tmsOperations   TMSOperation[]
+
+  @@index([brandCode])
+  @@index([currentStatus])
+}
+
+model NDR {
+  id               String        @id @default(cuid())
+  externalNdrId    String?       @unique
+  shipmentId       String
+  awb              String
+  reasonCode       NDRReasonCode
+  reasonRaw        String?
+  status           NDRStatus     @default(OPEN)
+  attemptNumber    Int           @default(1)
+  assignedOperator String?
+  ndrCreatedAt     DateTime      @default(now())
+  resolvedAt       DateTime?
+  createdAt        DateTime      @default(now())
+  updatedAt        DateTime      @updatedAt
+
+  shipment         Shipment      @relation(fields: [shipmentId], references: [id])
+  conversations    Conversation[]
+
+  @@index([status])
+  @@index([reasonCode])
+  @@index([awb])
+}
+
+model Conversation {
+  id                String             @id @default(cuid())
+  shipmentId        String
+  ndrId             String?
+  customerId        String
+  awb               String
+  language          SupportedLanguage  @default(EN)
+  status            ConversationStatus @default(ACTIVE)
+  humanTakeover     Boolean            @default(false)
+  assignedOperator  String?
+  reminderCount     Int                @default(0)
+  lastCustomerMsgAt DateTime?
+  lastAgentMsgAt    DateTime?
+  refusalClarified  Boolean            @default(false)
+  isEval            Boolean            @default(false)
+  tmsApiKeyOverride String?
+  stateJson         Json?
+  createdAt         DateTime           @default(now())
+  updatedAt         DateTime           @updatedAt
+
+  shipment          Shipment             @relation(fields: [shipmentId], references: [id])
+  ndr               NDR?                 @relation(fields: [ndrId], references: [id])
+  customer          Customer             @relation(fields: [customerId], references: [id])
+  messages          Message[]
+  outcome           ConversationOutcome?
+
+  @@index([awb])
+  @@index([status])
+  @@index([isEval])
+}
+
+model Message {
+  id             String        @id @default(cuid())
+  conversationId String
+  sender         MessageSender
+  content        String
+  maskedContent  String?
+  language       SupportedLanguage?
+  metadataJson   Json?
+  createdAt      DateTime      @default(now())
+
+  conversation   Conversation  @relation(fields: [conversationId], references: [id], onDelete: Cascade)
+
+  @@index([conversationId, createdAt])
+}
+
+model ConversationOutcome {
+  id                 String        @id @default(cuid())
+  conversationId     String        @unique
+  actionType         String        // REATTEMPT | ADDRESS_UPDATE | PREPAID_CONVERSION | RTO | OPT_OUT | ESCALATE | PENDING
+  reasonCode         NDRReasonCode?
+  language           SupportedLanguage
+  reattemptDate      String?       // YYYY-MM-DD (IST)
+  reattemptSlot      DeliverySlot?
+  updatedLine1       String?
+  updatedLandmark    String?
+  updatedCity        String?
+  updatedPincode     String?
+  pincodeServiceable Boolean?
+  prepaidPaymentLink String?
+  rtoReason          String?
+  optedOut           Boolean       @default(false)
+  escalated          Boolean       @default(false)
+  confidence         Float         @default(1.0)
+  summary            String?
+  createdAt          DateTime      @default(now())
+  updatedAt          DateTime      @updatedAt
+
+  conversation       Conversation  @relation(fields: [conversationId], references: [id], onDelete: Cascade)
+}
+
+model ShipmentTimeline {
+  id          String            @id @default(cuid())
+  shipmentId  String
+  awb         String
+  eventType   TimelineEventType
+  title       String
+  description String?
+  actor       String            @default("SYSTEM") // SYSTEM | AI | CUSTOMER | OPERATOR | TMS
+  metadata    Json?
+  occurredAt  DateTime          @default(now())
+
+  shipment    Shipment          @relation(fields: [shipmentId], references: [id], onDelete: Cascade)
+
+  @@index([shipmentId, occurredAt])
+  @@index([awb, occurredAt])
+}
+
+model TMSOperation {
+  id             String             @id @default(cuid())
+  shipmentId     String
+  awb            String
+  operationType  TMSOperationType
+  idempotencyKey String             @unique
+  requestPayload Json
+  responseStatus Int?
+  responseBody   Json?
+  status         TMSOperationStatus @default(PENDING)
+  attemptCount   Int                @default(1)
+  errorMessage   String?
+  createdAt      DateTime           @default(now())
+  updatedAt      DateTime           @updatedAt
+
+  shipment       Shipment           @relation(fields: [shipmentId], references: [id], onDelete: Cascade)
+
+  @@index([awb, operationType])
+  @@index([status])
+}
+
+model OptOut {
+  id          String   @id @default(cuid())
+  customerId  String?
+  phoneHash   String   @unique
+  awb         String?
+  reason      String   @default("CUSTOMER_STOP")
+  tmsSynced   Boolean  @default(false)
+  optedOutAt  DateTime @default(now())
+
+  customer    Customer? @relation(fields: [customerId], references: [id])
+
+  @@index([awb])
+}
+
+model AgentMetrics {
+  id                     String   @id @default(cuid())
+  metricDate             DateTime @unique
+  totalNdrs              Int      @default(0)
+  customersContacted     Int      @default(0)
+  conversationsActive    Int      @default(0)
+  successfullyRescued    Int      @default(0)
+  rtoConfirmed           Int      @default(0)
+  optedOutCount          Int      @default(0)
+  escalatedCount         Int      @default(0)
+  medianResolutionMins   Float    @default(0)
+  estimatedCostPerRescue Float    @default(0)
+  estimatedRtoSavingsInr Float    @default(0)
+  createdAt              DateTime @default(now())
+  updatedAt              DateTime @updatedAt
+}
