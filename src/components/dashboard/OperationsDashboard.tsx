@@ -57,9 +57,12 @@ export function OperationsDashboard() {
   const [conversationDetail, setConversationDetail] = useState<ConversationDetail | null>(null);
   const [selectedTimelineItem, setSelectedTimelineItem] = useState<NdrItem | null>(null);
 
+  const [overviewSource, setOverviewSource] = useState("ALL");
+
   const loadOverview = useCallback(async () => {
     try {
-      const res = await fetch("/api/dashboard/overview");
+      const qs = overviewSource !== "ALL" ? `?source=${overviewSource}` : "";
+      const res = await fetch(`/api/dashboard/overview${qs}`);
       if (!res.ok) return;
       const data = await res.json();
       if (data.kpis) setKpis(data.kpis);
@@ -67,7 +70,7 @@ export function OperationsDashboard() {
     } catch {
       // handled gracefully
     }
-  }, []);
+  }, [overviewSource]);
 
   const loadNdrs = useCallback(async () => {
     setLoadingNdrs(true);
@@ -242,6 +245,8 @@ export function OperationsDashboard() {
               charts={charts}
               estimatedRtoSavingsInr={kpis.estimatedRtoSavingsInr}
               estimatedCostPerRescue={kpis.estimatedCostPerRescue}
+              sourceFilter={overviewSource}
+              onSourceFilterChange={setOverviewSource}
             />
           </>
         )}

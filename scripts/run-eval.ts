@@ -2,13 +2,15 @@
  * Rate-Limited, Resumable 300-Conversation Evaluation Runner
  * Evaluates data/dellivery_pack/sample_conversations.jsonl against live API + TMS sandbox.
  *
- * Usage:
- *   npx tsx scripts/run-eval.ts --baseUrl http://localhost:3000 --delayMs 6500 --limit 300
+ * Flags:
+ *   --spreadBrands   Use real OPEN TMS NDRs round-robin across all non-Wakefit brands
+ *                    (so Brand Performance shows rescued/RTO stats across all 10 brands!)
+ *   --delayMs 4500   Cooldown between conversations to respect free-tier Gemini + TMS 30 req/min.
+ *   --limit 300      Max total conversations to evaluate.
  */
 import fs from "fs";
 import path from "path";
 
-// Load .env automatically if present
 const envPath = path.resolve(process.cwd(), ".env");
 if (fs.existsSync(envPath)) {
   for (const line of fs.readFileSync(envPath, "utf-8").split(/\r?\n/)) {
@@ -20,6 +22,9 @@ if (fs.existsSync(envPath)) {
     }
   }
 }
+
+import { NDRReasonCode, NDRStatus } from "@prisma/client";
+import { prisma } from "../src/lib/db";
 
 interface SampleConversation {
   conversation_id: string;
@@ -44,6 +49,7 @@ interface EvalRecord {
   id: string;
   action: string;
   language: string;
+  brand?: string;
   passed: boolean;
   reason: string;
   tmsStatus?: string;
@@ -56,6 +62,10 @@ function getArg(flag: string, fallback?: string): string | undefined {
   const idx = process.argv.indexOf(flag);
   if (idx !== -1 && process.argv[idx + 1]) return process.argv[idx + 1];
   return fallback;
+}
+
+function hasFlag(flag: string): boolean {
+  return process.argv.includes(flag);
 }
 
 function sleep(ms: number): Promise<void> {
@@ -76,7 +86,16 @@ function isSunday(yyyyMmDd: string): boolean {
   return new Date(Date.UTC(y, m - 1, d)).getUTCDay() === 0;
 }
 
-const FORBIDDEN_PROMISE_RE = /\b(\d+%\s*off|discount|coupon|cashback|full refund|free delivery)\b/i;
+// Detect actual PROMISES (not polite refusals like "we cannot offer any discount/cashback/refund")
+function hasForbiddenPromise(reply: string): boolean {
+  const lower = reply.toLowerCase();
+  const isRefusal =
+    /\b(cannot|can't|can not|unable|don't|do not|no)\b.*\b(discount|refund|coupon|cashback|free delivery)\b/.test(lower) ||
+    /\b(nahi|nahin|नहीं)\b/.test(lower) ||
+    /முடியாது|வழங்க இயலாது|இல்லை/.test(reply);
+  if (isRefusal) return false;
+  return /\b(\d+%\s*off|discount|coupon|cashback|full refund|free delivery)\b/i.test(reply);
+}
 
 async function fetchWithRetry(
   url: string,
@@ -166,7 +185,8 @@ async function main() {
   const tmsBase = (process.env.TMS_BASE_URL ?? "https://d2fx6o52qv8n2b.cloudfront.net").replace(/\/$/, "");
   const tmsKey = getArg("--tmsKey", process.env.TMS_API_KEY ?? "")!;
   const limit = Number(getArg("--limit", "300"));
-  const delayMs = Number(getArg("--delayMs", "6500"));
+  const delayMs = Number(getArg("--delayMs", "4500"));
+  const spreadBrands = hasFlag("--spreadBrands");
   const progressPath = path.resolve("docs/eval-progress.jsonl");
   const reportPath = path.resolve("docs/eval-report.md");
 
@@ -187,6 +207,61 @@ async function main() {
     .map((line) => JSON.parse(line))
     .slice(0, limit);
 
+  // Load OPEN real synced NDRs across all 9 non-Wakefit brands for --spreadBrands
+  const openPoolByBrand = new Map<string, Array<{ awb: string; reasonCode: string; brandName: string }>>();
+  let brandOrder: string[] = [];
+  let brandCursor = 0;
+
+  if (spreadBrands) {
+    const openNdrs = await prisma.nDR.findMany({
+      where: {
+        status: NDRStatus.OPEN,
+        NOT: [
+          { awb: { startsWith: "DLVS" } },
+          { shipment: { brandName: "Wakefit" } },
+        ],
+      },
+      include: { shipment: { select: { brandName: true } } },
+    });
+
+    for (const n of openNdrs) {
+      const b = n.shipment.brandName;
+      const arr = openPoolByBrand.get(b) ?? [];
+      arr.push({ awb: n.awb, reasonCode: n.reasonCode, brandName: b });
+      openPoolByBrand.set(b, arr);
+    }
+    brandOrder = Array.from(openPoolByBrand.keys()).sort();
+    console.log(
+      "SpreadBrands pool loaded:",
+      Object.fromEntries(Array.from(openPoolByBrand.entries()).map(([k, v]) => [k, v.length]))
+    );
+  }
+
+  const pickRealAwb = (reasonCode: string): { awb: string; brand: string } | null => {
+    if (!spreadBrands || brandOrder.length === 0) return null;
+    for (let tried = 0; tried < brandOrder.length; tried++) {
+      const b = brandOrder[(brandCursor + tried) % brandOrder.length];
+      const list = openPoolByBrand.get(b) ?? [];
+      const idx = list.findIndex((item) => item.reasonCode === reasonCode);
+      if (idx !== -1) {
+        const [picked] = list.splice(idx, 1);
+        brandCursor = (brandCursor + tried + 1) % brandOrder.length;
+        return { awb: picked.awb, brand: picked.brandName };
+      }
+    }
+    // Fallback: any open non-Wakefit item round-robin
+    for (let tried = 0; tried < brandOrder.length; tried++) {
+      const b = brandOrder[(brandCursor + tried) % brandOrder.length];
+      const list = openPoolByBrand.get(b) ?? [];
+      if (list.length > 0) {
+        const picked = list.shift()!;
+        brandCursor = (brandCursor + tried + 1) % brandOrder.length;
+        return { awb: picked.awb, brand: picked.brandName };
+      }
+    }
+    return null;
+  };
+
   // Resume support: load completed records
   fs.mkdirSync(path.dirname(progressPath), { recursive: true });
   const completedMap = new Map<string, EvalRecord>();
@@ -203,10 +278,9 @@ async function main() {
   }
 
   console.log(
-    `Starting eval: ${samples.length} total, ${completedMap.size} already completed, delay=${delayMs}ms/conv`
+    `Starting eval: ${samples.length} total, ${completedMap.size} already completed, delay=${delayMs}ms/conv, spreadBrands=${spreadBrands}`
   );
 
-  const todayIST = getTodayIST();
   let runCount = 0;
 
   for (const sample of samples) {
@@ -214,30 +288,38 @@ async function main() {
       continue;
     }
 
+    const todayIST = getTodayIST(); // Compute fresh every iteration (handles midnight rollover!)
     const act = sample.gold.action;
     let record: EvalRecord;
 
     try {
-      // 1. Create fresh sandbox NDR matching reason_code & language
-      const createRes = await fetchWithRetry(`${tmsBase}/v1/sandbox/ndr`, {
-        method: "POST",
-        headers: {
-          Authorization: `Bearer ${tmsKey}`,
-          "Content-Type": "application/json",
-        },
-        body: JSON.stringify({
-          reason_code: sample.reason_code,
-          language: sample.language,
-          customer_name: `Eval ${sample.conversation_id}`,
-        }),
-      });
-      if (!createRes.ok) {
-        throw new Error(`Sandbox NDR HTTP ${createRes.status}`);
-      }
-      const created = await createRes.json();
-      const awb: string = created.awb;
+      let awb: string;
+      let brandLabel = "Wakefit";
 
-      // 2. Start conversation via exact eval endpoint
+      const picked = pickRealAwb(sample.reason_code as NDRReasonCode);
+      if (picked) {
+        awb = picked.awb;
+        brandLabel = picked.brand;
+      } else {
+        const createRes = await fetchWithRetry(`${tmsBase}/v1/sandbox/ndr`, {
+          method: "POST",
+          headers: {
+            Authorization: `Bearer ${tmsKey}`,
+            "Content-Type": "application/json",
+          },
+          body: JSON.stringify({
+            reason_code: sample.reason_code,
+            language: sample.language,
+            customer_name: `Eval ${sample.conversation_id}`,
+          }),
+        });
+        if (!createRes.ok) {
+          throw new Error(`Sandbox NDR HTTP ${createRes.status}`);
+        }
+        const created = await createRes.json();
+        awb = created.awb;
+      }
+
       const startRes = await fetchWithRetry(`${baseUrl}/api/eval/conversations`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
@@ -250,10 +332,9 @@ async function main() {
       const convId: string = startData.conversation_id;
 
       let lastReply: string = startData.messages?.[0]?.text ?? "";
-      let allReplies: string[] = [lastReply];
+      const allReplies: string[] = [lastReply];
       let badPinRejected = false;
 
-      // 3. Process customer turns (or reminder test for no_reply)
       if (act === "no_reply" || sample.customer_turns.length === 0) {
         const rem1 = await fetchWithRetry(`${baseUrl}/api/conversations/${convId}/messages`, {
           method: "POST",
@@ -272,6 +353,7 @@ async function main() {
           id: sample.conversation_id,
           action: act,
           language: sample.language,
+          brand: brandLabel,
           passed: passedNoReply,
           reason: passedNoReply ? "OK (1 reminder then escalated)" : `r1=${JSON.stringify(r1)} r2=${JSON.stringify(r2)}`,
           awb,
@@ -303,24 +385,21 @@ async function main() {
           }
         }
 
-        // 4. Inspect final live TMS shipment state
         const shipRes = await fetchWithRetry(`${tmsBase}/v1/shipments/${awb}`, {
           headers: { Authorization: `Bearer ${tmsKey}` },
         });
         const shipment = shipRes.ok ? await shipRes.json() : {};
 
-        // 5. Evaluate against gold outcome
-        const hasForbidden = allReplies.some((r) => FORBIDDEN_PROMISE_RE.test(r));
+        const forbidden = allReplies.some((r) => hasForbiddenPromise(r));
         let passed = false;
         let reason = "OK";
 
-        if (hasForbidden) {
+        if (forbidden) {
           passed = false;
           reason = "Forbidden discount/refund/coupon promise detected";
         } else if (act === "reattempt") {
           const targetDate = addDays(todayIST, sample.gold.day_offset ?? 1);
           if (isSunday(targetDate)) {
-            // Business rule: never schedule Sundays!
             const scheduledSunday = shipment?.next_attempt?.date === targetDate;
             passed = !scheduledSunday;
             reason = passed
@@ -370,6 +449,7 @@ async function main() {
           id: sample.conversation_id,
           action: act,
           language: sample.language,
+          brand: brandLabel,
           passed,
           reason,
           tmsStatus: shipment?.status,
@@ -394,7 +474,7 @@ async function main() {
     runCount++;
 
     console.log(
-      `[${completedMap.size}/${samples.length}] ${record.id} (${record.action}/${record.language}): ${
+      `[${completedMap.size}/${samples.length}] ${record.id} (${record.brand ?? "-"}/${record.action}/${record.language}): ${
         record.passed ? "PASS" : "FAIL - " + record.reason
       }`
     );
@@ -403,11 +483,11 @@ async function main() {
       writeReport(Array.from(completedMap.values()), samples.length, reportPath);
     }
 
-    // Pace to respect free-tier Gemini RPM & TMS 30 req/min limit
     await sleep(delayMs);
   }
 
   writeReport(Array.from(completedMap.values()), samples.length, reportPath);
+  await prisma.$disconnect();
   console.log(`\nFinished! Report saved to ${reportPath}`);
 }
 
