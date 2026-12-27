@@ -1,0 +1,16 @@
+{
+  "framework": "nextjs",
+  "installCommand": "npm install --legacy-peer-deps",
+  "buildCommand": "npx prisma generate && next build",
+  "functions": {
+    "src/app/api/eval/**": {
+      "maxDuration": 60
+    },
+    "src/app/api/ndr/sync/route.ts": {
+      "maxDuration": 60
+    },
+    "src/app/api/conversations/**": {
+      "maxDuration": 60
+    }
+  }
+}
